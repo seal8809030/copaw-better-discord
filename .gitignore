@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Logs
+*.log
+logs/
+
+# Test / temp
+.tmp/
+tmp/
+*.bak
+
+# OS
+.DS_Store
+Thumbs.db

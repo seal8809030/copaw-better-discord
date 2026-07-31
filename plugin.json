@@ -1,0 +1,18 @@
+{
+  "id": "better-discord",
+  "name": "Better Discord",
+  "version": "25.2.2",
+  "description": "Enhanced Discord channel: embed cards, lazy thinking threads, typing indicators, LLM-based thread renaming, table-to-image rendering, and dynamic slash commands.",
+  "author": "Better Discord Contributors",
+  "entry": {
+    "backend": "plugin.py",
+    "frontend": null
+  },
+  "dependencies": [],
+  "qwenpaw_version": {
+    "min": "2.0.1"
+  },
+  "meta": {
+    "channel": true
+  }
+}
