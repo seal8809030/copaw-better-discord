@@ -1,0 +1,324 @@
+# -*- coding: utf-8 -*-
+"""BetterDiscordChannel: enhanced Discord channel for QwenPaw.
+
+Composes the feature mixins (sending, embeds, threads, typing, slash) on
+top of the built-in :class:`DiscordChannel` and wires the lifecycle hooks,
+event interception, and streaming paths together.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+import discord
+from qwenpaw.schemas import ContentType, MessageType, TextContent
+
+from qwenpaw.app.channels.base import OnReplySent, ProcessHandler
+from qwenpaw.app.channels.discord_.channel import DiscordChannel
+
+from .content import extract_text
+from .embeds import EmbedMixin, TOOL_TYPES
+from .indicators import TypingMixin
+from .sender import SendMixin
+from .slash import SlashMixin
+from .threads import ThreadMixin
+
+logger = logging.getLogger("qwenpaw.better_discord")
+
+__version__ = "1.0.0"
+
+
+class BetterDiscordChannel(
+    SendMixin,
+    EmbedMixin,
+    ThreadMixin,
+    TypingMixin,
+    SlashMixin,
+    DiscordChannel,
+):
+    """Enhanced Discord channel with embed cards, typing indicators, thinking
+    threads, table→image rendering, and dynamic slash commands."""
+
+    channel = "better_discord"  # Plugin channel key (built-in "discord" is reserved)
+
+    # ── defaults (overridable via config) ───────────────────────────────────
+    color_call = 0x5865F2
+    color_output = 0x57F287
+    color_thinking = 0xFEE75C
+    color_help = 0xED4245
+    color_model = 0xEB459E
+    color_memory = 0x2B2D31
+    max_field_len = 900
+    max_output_len = 1800
+    max_call_arg_len = 1200
+    embed_arg_len = 800
+    show_tool_details = True
+    filter_tool_messages = False
+    filter_thinking = False
+    thread_auto_archive = 1440
+    thread_name = "💬 thinking..."
+    typing_interval = 8
+    rename_model = ""
+    workspace_dir: Path | None = None
+
+    def __init__(self, **kwargs: Any) -> None:
+        # Pop BetterDiscord-specific kwargs before passing the rest to
+        # the parent DiscordChannel (parent does not accept them).
+        self.show_tool_details = kwargs.pop("show_tool_details", True)
+        self.filter_tool_messages = kwargs.pop("filter_tool_messages", False)
+        self.filter_thinking = kwargs.pop("filter_thinking", False)
+        self.thread_auto_archive = kwargs.pop("thread_auto_archive", 1440)
+        self.typing_interval = kwargs.pop("typing_interval", 8)
+        self.rename_model = kwargs.pop("rename_model", "")
+        workspace_dir = kwargs.pop("workspace_dir", None)
+        client = kwargs.pop("client", None)
+        bot = kwargs.pop("bot", None)
+        super().__init__(**kwargs)
+        # Only override self._client if explicitly provided in kwargs;
+        # otherwise keep the one created by parent DiscordChannel.__init__.
+        if client is not None or bot is not None:
+            self._client = client or bot
+        self.workspace_dir = workspace_dir
+        self._typing_tasks: dict[str, asyncio.Task] = {}
+        self._active_thread_id: str | None = None
+        self._active_channel_id: str | None = None
+        self._active_user_text: str | None = None
+        self._active_reply_text: str | None = None
+        # Native reply tracking
+        self._active_trigger_msg_id: str | None = None
+        self._is_final_reply: bool = False
+        # Slash command tracking
+        self._pending_slash: dict[str, discord.Interaction] = {}
+        self._slash_started: dict[str, float] = {}
+
+        logger.info("BetterDiscord v%s initialized", __version__)
+        self._cleanup_stale_table_temps()
+
+        if self.enabled and self._client is not None:
+            self._cmd_tree = discord.app_commands.CommandTree(self._client)
+
+            @self._client.event
+            async def on_interaction(interaction: discord.Interaction) -> None:
+                await self._cmd_tree.interaction(interaction)
+
+            @self._client.event
+            async def on_ready() -> None:
+                try:
+                    await self.register_slash_commands()
+                    await self._cmd_tree.sync()
+                    logger.info("Slash commands synced (%s)", self._client.user)
+                except Exception:
+                    logger.error("Failed to sync slash commands", exc_info=True)
+
+    # ── factory methods ─────────────────────────────────────────────────────
+
+    @classmethod
+    def from_env(cls, process: ProcessHandler, on_reply_sent: OnReplySent = None) -> "BetterDiscordChannel":
+        return cls(
+            process=process,
+            enabled=os.getenv("DISCORD_CHANNEL_ENABLED", "0") == "1",
+            token=os.getenv("DISCORD_BOT_TOKEN", ""),
+            http_proxy=os.getenv("DISCORD_HTTP_PROXY", ""),
+            http_proxy_auth=os.getenv("DISCORD_HTTP_PROXY_AUTH", ""),
+            bot_prefix=os.getenv("DISCORD_BOT_PREFIX", ""),
+            on_reply_sent=on_reply_sent,
+            dm_policy=os.getenv("DISCORD_DM_POLICY", "open"),
+            group_policy=os.getenv("DISCORD_GROUP_POLICY", "open"),
+            allow_from=[],
+            deny_message=os.getenv("DISCORD_DENY_MESSAGE", ""),
+            require_mention=os.getenv("DISCORD_REQUIRE_MENTION", "0") == "1",
+            accept_bot_messages=os.getenv("DISCORD_ACCEPT_BOT_MESSAGES", "0") == "1",
+        )
+
+    @classmethod
+    def from_config(cls, process: ProcessHandler, config: Any, on_reply_sent: OnReplySent = None,
+                    show_tool_details: bool = True, filter_tool_messages: bool = False,
+                    filter_thinking: bool = False, workspace_dir: Path | None = None,
+                    ) -> "BetterDiscordChannel":
+        c = config if isinstance(config, dict) else getattr(config, "model_dump", lambda: vars(config))()
+        s = lambda k: (c.get(k) or "").strip()
+        return cls(
+            process=process,
+            enabled=bool(c.get("enabled", False)),
+            token=s("bot_token"),
+            http_proxy=s("http_proxy"),
+            http_proxy_auth=s("http_proxy_auth"),
+            bot_prefix=s("bot_prefix"),
+            on_reply_sent=on_reply_sent,
+            show_tool_details=show_tool_details,
+            filter_tool_messages=filter_tool_messages,
+            filter_thinking=filter_thinking,
+            dm_policy=c.get("dm_policy") or "open",
+            group_policy=c.get("group_policy") or "open",
+            allow_from=c.get("allow_from") or [],
+            deny_message=s("deny_message"),
+            require_mention=c.get("require_mention", False),
+            accept_bot_messages=c.get("accept_bot_messages", False),
+        )
+
+    # ── lifecycle hooks ─────────────────────────────────────────────────────
+
+    async def _before_consume_process(self, request: Any) -> None:
+        await super()._before_consume_process(request)
+        cid = self._get_channel_id(request)
+        if cid:
+            self._active_channel_id = cid
+            self._start_typing(cid)
+        # Capture trigger message_id for native reply
+        meta = getattr(request, "channel_meta", {}) or {}
+        mid = meta.get("message_id")
+        if mid:
+            self._active_trigger_msg_id = str(mid)
+        for msg in reversed(getattr(request, "input", None) or []):
+            if getattr(msg, "role", None) == "user":
+                self._active_user_text = extract_text(getattr(msg, "content", ""))
+                break
+
+    async def _on_process_completed(self, request: Any, to_handle: str, send_meta: dict[str, Any]) -> None:
+        self._stop_typing(self._active_channel_id)
+        # Capture values before they are cleared
+        cid = self._active_channel_id
+        reply = self._active_reply_text or ""
+        user = self._active_user_text or ""
+        tid = self._active_thread_id
+        # Rename thinking thread with LLM-generated title
+        if tid and (user or reply):
+            asyncio.create_task(self.rename_thread(tid, user, reply))
+        self._active_thread_id = self._active_channel_id = None
+        self._active_user_text = self._active_reply_text = None
+        # Reset native reply state
+        self._active_trigger_msg_id = None
+        self._is_final_reply = False
+        cid2 = self._get_channel_id(request)
+        if cid2:
+            self._pending_slash.pop(cid2, None)
+            self._slash_started.pop(cid2, None)
+        await super()._on_process_completed(request, to_handle, send_meta)
+
+    async def _on_consume_error(self, request: Any, to_handle: str, err_text: str) -> None:
+        self._stop_typing(self._active_channel_id)
+        self._active_thread_id = self._active_channel_id = None
+        self._active_user_text = self._active_reply_text = None
+        # Reset native reply state
+        self._active_trigger_msg_id = None
+        self._is_final_reply = False
+        cid = self._get_channel_id(request)
+        if cid:
+            self._pending_slash.pop(cid, None)
+            self._slash_started.pop(cid, None)
+        await super()._on_consume_error(request, to_handle, err_text)
+
+    # ── streaming / event interception ──────────────────────────────────────
+
+    async def on_streaming_end(self, request: Any, to_handle: str, event: Any,
+                               send_meta: dict[str, Any], stream_type: str,
+                               accumulated_text: str = "") -> None:
+        # If the final streamed text contains tables, route it through the
+        # table→image pipeline (short texts would otherwise be edited in
+        # place, bypassing send() interception entirely).
+        from .table_renderer import extract_tables
+
+        if accumulated_text and extract_tables(accumulated_text):
+            state = send_meta.pop("_discord_stream", None)
+            msg = state.get("message") if state else None
+            if msg is not None:
+                try:
+                    await msg.delete()
+                except Exception:
+                    logger.debug("discord: streaming end placeholder delete failed")
+            parts = [TextContent(type=ContentType.TEXT, text=accumulated_text)]
+            await self.send_content_parts(to_handle, parts, send_meta)
+            return
+        await super().on_streaming_end(
+            request, to_handle, event, send_meta, stream_type, accumulated_text
+        )
+
+    async def on_event_message_completed(self, request: Any, to_handle: str,
+                                         event: Any, send_meta: dict[str, Any]) -> None:
+        msg_type = getattr(event, "type", None)
+        event_content = getattr(event, "content", "")
+
+        if msg_type == "message":
+            text = extract_text(event_content)
+            if text:
+                self._active_reply_text = text
+            # Inject is_final_reply flag for send()
+            self._is_final_reply = True
+            return await super().on_event_message_completed(request, to_handle, event, send_meta)
+
+        if msg_type not in TOOL_TYPES and msg_type != MessageType.REASONING:
+            return await super().on_event_message_completed(request, to_handle, event, send_meta)
+
+        thread_id = await self.ensure_thread(request)
+        if not thread_id:
+            return await super().on_event_message_completed(request, to_handle, event, send_meta)
+
+        embed = self.build_embed(event)
+        if embed:
+            await self.send_to_thread(thread_id, embed=embed)
+        else:
+            text = self.build_fallback_text(event)
+            if text:
+                await self.send_to_thread(thread_id, text=text)
+            else:
+                await super().on_event_message_completed(request, to_handle, event, send_meta)
+
+    # ── context usage ───────────────────────────────────────────────────────
+
+    async def get_context_usage_str(self) -> str:
+        """Return current context-token usage, e.g. " | 12.9K/128K - 9.8%".
+
+        Returns an empty string when usage cannot be determined.
+        """
+        try:
+            ws = getattr(self, "_workspace", None)
+            if ws is None:
+                logger.info("[TokenUsage] _workspace is None")
+                return ""
+            ctx_mgr = getattr(ws, "context_manager", None)
+            if ctx_mgr is None:
+                logger.info("[TokenUsage] context_manager is None")
+                return ""
+            agent_ctx = ctx_mgr.get_agent_context()
+            if agent_ctx is None:
+                logger.info("[TokenUsage] agent_ctx is None")
+                return ""
+            # Determine window size (max_input_length)
+            try:
+                cfg = getattr(ws, "config", None)
+                if cfg is not None:
+                    max_input = cfg.running.max_input_length
+                else:
+                    max_input = 128 * 1024
+            except Exception:
+                max_input = 128 * 1024
+            stats = await agent_ctx.estimate_tokens(max_input)
+            estimated = stats.get("estimated_tokens", 0)
+            ratio = stats.get("context_usage_ratio", 0.0)
+            logger.info(f"[TokenUsage] estimated={estimated}, max_input={max_input}, ratio={ratio:.1f}%")
+            if estimated <= 0:
+                return ""
+
+            def _fmt_k(n: int) -> str:
+                return f"{n / 1000:.1f}K" if n >= 1000 else str(n)
+
+            return f" | {_fmt_k(estimated)}/{_fmt_k(max_input)} - {ratio:.1f}%"
+        except Exception:
+            logger.info("Failed to get context usage", exc_info=True)
+            return ""
+
+    # ── misc helpers ────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _extract_invoke_input(content: Any) -> str | None:
+        if isinstance(content, list):
+            content = "".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+        return re.sub(r"\s+", " ", str(content or "").strip())[:100].strip() or None
+
+    @staticmethod
+    def _get_channel_id(request: Any) -> str | None:
+        return (getattr(request, "channel_meta", {}) or {}).get("channel_id")

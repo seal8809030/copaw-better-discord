@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 
-from .better_discord import BetterDiscordChannel
+from .channel import BetterDiscordChannel
 
 logger = logging.getLogger("qwenpaw.plugin.better_discord")
 
