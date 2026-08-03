@@ -65,13 +65,14 @@ class BetterDiscordChannel(
     typing_interval = 8
     rename_model = ""
     workspace_dir: Path | None = None
-    # How long a cron/proactive thinking thread is reused.  A single cron run
-    # may emit several intermediate MESSAGE events (agent reports), so the
-    # thread must NOT be reset on each message.  Instead we reuse the same
-    # thread within this window and only create a fresh one after it expires
-    # (e.g. the next day's run).  This also absorbs duplicate triggers
-    # (misfire catch-up + scheduled run) into one thread.
-    cron_thread_ttl = 7200  # seconds (2 hours)
+    # How long a cron/proactive thinking thread stays active after the last
+    # tool/reasoning event written into it (sliding window).  A single cron
+    # run may emit several intermediate MESSAGE events (agent reports) and
+    # keeps producing tool events, so the thread must NOT be reset on each
+    # message.  Instead we reuse the same thread while tool events keep
+    # flowing, and create a fresh one once the window expires (e.g. the next
+    # day's run, or a manual `cron run` issued minutes later).
+    cron_thread_ttl = 300  # seconds (5 minutes)
 
     def __init__(self, **kwargs: Any) -> None:
         # Pop BetterDiscord-specific kwargs before passing the rest to
@@ -99,7 +100,7 @@ class BetterDiscordChannel(
         # Cron / proactive-send thinking thread (no trigger message available)
         self._cron_thread_id: str | None = None
         self._cron_anchor_msg_id: str | None = None
-        self._cron_thread_created_at: float | None = None
+        self._cron_thread_last_activity: float | None = None
         # Native reply tracking
         self._active_trigger_msg_id: str | None = None
         self._is_final_reply: bool = False
@@ -248,6 +249,7 @@ class BetterDiscordChannel(
             if not meta.get("message_id"):
                 thread_id = await self._ensure_cron_thread(session_id, meta)
                 if thread_id:
+                    self._cron_thread_last_activity = time.time()
                     embed = self.build_embed(event)
                     if embed:
                         await self.send_to_thread(thread_id, embed=embed)
@@ -275,22 +277,24 @@ class BetterDiscordChannel(
         channel, then creates a thread on it.  Subsequent tool/reasoning
         events for the same run are routed into that thread.
 
-        The thread is reused within ``cron_thread_ttl`` seconds, so multiple
-        intermediate MESSAGE events inside one run (or duplicate triggers
-        like misfire catch-up + scheduled run) all share the same thread and
-        anchor.  A fresh thread is created only after the TTL expires (e.g.
-        the next day's run).
+        The thread is reused while tool/reasoning events keep flowing into it
+        (sliding ``cron_thread_ttl`` window, default 5 minutes).  A single
+        cron run may emit several intermediate MESSAGE events (agent reports)
+        between tool events, so the thread must NOT be reset on each message.
+        A fresh thread + anchor is created only when the window expires — i.e.
+        once the run is over and a later run starts (next day's schedule, or a
+        manual ``cron run`` minutes later).
         """
         if self._cron_thread_id:
             if (
-                self._cron_thread_created_at is not None
-                and time.time() - self._cron_thread_created_at < self.cron_thread_ttl
+                self._cron_thread_last_activity is not None
+                and time.time() - self._cron_thread_last_activity < self.cron_thread_ttl
             ):
                 return self._cron_thread_id
             # Expired window → clear and create a fresh thread below.
             self._cron_thread_id = None
             self._cron_anchor_msg_id = None
-            self._cron_thread_created_at = None
+            self._cron_thread_last_activity = None
 
         # Resolve target channel from session_id (discord:ch:<id>) or meta.
         cid = meta.get("channel_id")
@@ -315,7 +319,7 @@ class BetterDiscordChannel(
             )
             self._cron_thread_id = str(thread.id)
             self._cron_anchor_msg_id = str(anchor.id)
-            self._cron_thread_created_at = time.time()
+            self._cron_thread_last_activity = time.time()
             logger.info("Cron thread created: %s (anchor %s)", thread.id, anchor.id)
             return self._cron_thread_id
         except Exception:
