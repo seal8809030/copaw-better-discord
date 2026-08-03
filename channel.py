@@ -11,6 +11,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,13 @@ class BetterDiscordChannel(
     typing_interval = 8
     rename_model = ""
     workspace_dir: Path | None = None
+    # How long a cron/proactive thinking thread is reused.  A single cron run
+    # may emit several intermediate MESSAGE events (agent reports), so the
+    # thread must NOT be reset on each message.  Instead we reuse the same
+    # thread within this window and only create a fresh one after it expires
+    # (e.g. the next day's run).  This also absorbs duplicate triggers
+    # (misfire catch-up + scheduled run) into one thread.
+    cron_thread_ttl = 7200  # seconds (2 hours)
 
     def __init__(self, **kwargs: Any) -> None:
         # Pop BetterDiscord-specific kwargs before passing the rest to
@@ -91,6 +99,7 @@ class BetterDiscordChannel(
         # Cron / proactive-send thinking thread (no trigger message available)
         self._cron_thread_id: str | None = None
         self._cron_anchor_msg_id: str | None = None
+        self._cron_thread_created_at: float | None = None
         # Native reply tracking
         self._active_trigger_msg_id: str | None = None
         self._is_final_reply: bool = False
@@ -247,17 +256,17 @@ class BetterDiscordChannel(
                         if text:
                             await self.send_to_thread(thread_id, text=text)
                     return
-        # Final reply (normal message) → main channel, then reset cron thread
-        # so the next cron run creates a fresh thread.
+        # Final reply (normal message) → main channel.  Do NOT reset the cron
+        # thread here: a single cron run may emit several intermediate MESSAGE
+        # events (e.g. agent progress reports) before the real final reply.
+        # Thread reuse/creation is governed by cron_thread_ttl in
+        # _ensure_cron_thread instead.
         await super().send_event(
             user_id=user_id,
             session_id=session_id,
             event=event,
             meta=meta,
         )
-        if msg_type == MessageType.MESSAGE:
-            self._cron_thread_id = None
-            self._cron_anchor_msg_id = None
 
     async def _ensure_cron_thread(self, session_id: str, meta: dict) -> str | None:
         """Create (once per cron run) the thinking thread for a cron job.
@@ -265,9 +274,23 @@ class BetterDiscordChannel(
         Sends an anchor message ``任務名稱 : <job_name>`` to the target
         channel, then creates a thread on it.  Subsequent tool/reasoning
         events for the same run are routed into that thread.
+
+        The thread is reused within ``cron_thread_ttl`` seconds, so multiple
+        intermediate MESSAGE events inside one run (or duplicate triggers
+        like misfire catch-up + scheduled run) all share the same thread and
+        anchor.  A fresh thread is created only after the TTL expires (e.g.
+        the next day's run).
         """
         if self._cron_thread_id:
-            return self._cron_thread_id
+            if (
+                self._cron_thread_created_at is not None
+                and time.time() - self._cron_thread_created_at < self.cron_thread_ttl
+            ):
+                return self._cron_thread_id
+            # Expired window → clear and create a fresh thread below.
+            self._cron_thread_id = None
+            self._cron_anchor_msg_id = None
+            self._cron_thread_created_at = None
 
         # Resolve target channel from session_id (discord:ch:<id>) or meta.
         cid = meta.get("channel_id")
@@ -292,6 +315,7 @@ class BetterDiscordChannel(
             )
             self._cron_thread_id = str(thread.id)
             self._cron_anchor_msg_id = str(anchor.id)
+            self._cron_thread_created_at = time.time()
             logger.info("Cron thread created: %s (anchor %s)", thread.id, anchor.id)
             return self._cron_thread_id
         except Exception:
