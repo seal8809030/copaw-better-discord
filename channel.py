@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import discord
-from qwenpaw.schemas import ContentType, MessageType, TextContent
+from qwenpaw.schemas import ContentType, MessageType, RunStatus, TextContent
 
 from qwenpaw.app.channels.base import OnReplySent, ProcessHandler
 from qwenpaw.app.channels.discord_.channel import DiscordChannel
@@ -29,7 +29,7 @@ from .threads import ThreadMixin
 
 logger = logging.getLogger("qwenpaw.better_discord")
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 
 class BetterDiscordChannel(
@@ -88,6 +88,9 @@ class BetterDiscordChannel(
         self._active_channel_id: str | None = None
         self._active_user_text: str | None = None
         self._active_reply_text: str | None = None
+        # Cron / proactive-send thinking thread (no trigger message available)
+        self._cron_thread_id: str | None = None
+        self._cron_anchor_msg_id: str | None = None
         # Native reply tracking
         self._active_trigger_msg_id: str | None = None
         self._is_final_reply: bool = False
@@ -213,6 +216,87 @@ class BetterDiscordChannel(
         await super()._on_consume_error(request, to_handle, err_text)
 
     # ── streaming / event interception ──────────────────────────────────────
+
+    async def send_event(self, *, user_id: str, session_id: str, event: Any,
+                         meta: dict | None = None) -> None:
+        """Route cron / proactive tool & reasoning events into a dedicated
+        thinking thread (anchor message "任務名稱 : …" + thread).
+
+        Normal interactive conversations flow through
+        ``on_event_message_completed`` instead, so this override only
+        affects the cron / proactive-send path (CronExecutor → send_event).
+        """
+        obj = getattr(event, "object", None)
+        status = getattr(event, "status", None)
+        if obj != "message" or status != RunStatus.Completed:
+            return
+
+        msg_type = getattr(event, "type", None)
+        meta = dict(meta or {})
+
+        # Tool / reasoning events during a cron run → thread (no trigger msg).
+        if msg_type in TOOL_TYPES or msg_type == MessageType.REASONING:
+            if not meta.get("message_id"):
+                thread_id = await self._ensure_cron_thread(session_id, meta)
+                if thread_id:
+                    embed = self.build_embed(event)
+                    if embed:
+                        await self.send_to_thread(thread_id, embed=embed)
+                    else:
+                        text = self.build_fallback_text(event)
+                        if text:
+                            await self.send_to_thread(thread_id, text=text)
+                    return
+        # Final reply (normal message) → main channel, then reset cron thread
+        # so the next cron run creates a fresh thread.
+        await super().send_event(
+            user_id=user_id,
+            session_id=session_id,
+            event=event,
+            meta=meta,
+        )
+        if msg_type == MessageType.MESSAGE:
+            self._cron_thread_id = None
+            self._cron_anchor_msg_id = None
+
+    async def _ensure_cron_thread(self, session_id: str, meta: dict) -> str | None:
+        """Create (once per cron run) the thinking thread for a cron job.
+
+        Sends an anchor message ``任務名稱 : <job_name>`` to the target
+        channel, then creates a thread on it.  Subsequent tool/reasoning
+        events for the same run are routed into that thread.
+        """
+        if self._cron_thread_id:
+            return self._cron_thread_id
+
+        # Resolve target channel from session_id (discord:ch:<id>) or meta.
+        cid = meta.get("channel_id")
+        if not cid:
+            parts = (session_id or "").split(":")
+            if len(parts) >= 3 and parts[0] == "discord" and parts[1] == "ch":
+                cid = parts[2]
+        if not cid:
+            return None
+        try:
+            channel = self._client.get_channel(int(cid)) or await self._client.fetch_channel(int(cid))
+        except Exception:
+            logger.warning("Cron thread: cannot resolve channel %s", cid, exc_info=True)
+            return None
+
+        job_name = (meta.get("job_name") or "Cron 任務").strip()
+        try:
+            anchor = await channel.send(f"任務名稱 : {job_name}")
+            thread = await anchor.create_thread(
+                name=job_name[:100] or "💬 thinking...",
+                auto_archive_duration=self.thread_auto_archive,
+            )
+            self._cron_thread_id = str(thread.id)
+            self._cron_anchor_msg_id = str(anchor.id)
+            logger.info("Cron thread created: %s (anchor %s)", thread.id, anchor.id)
+            return self._cron_thread_id
+        except Exception:
+            logger.warning("Cron thread creation failed in channel %s", cid, exc_info=True)
+            return None
 
     async def on_streaming_end(self, request: Any, to_handle: str, event: Any,
                                send_meta: dict[str, Any], stream_type: str,
