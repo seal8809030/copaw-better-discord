@@ -30,7 +30,7 @@ from .threads import ThreadMixin
 
 logger = logging.getLogger("qwenpaw.better_discord")
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 
 class BetterDiscordChannel(
@@ -98,9 +98,16 @@ class BetterDiscordChannel(
         self._active_user_text: str | None = None
         self._active_reply_text: str | None = None
         # Cron / proactive-send thinking thread (no trigger message available)
+        # One thread per cron run; run boundaries come from the runtime hooks
+        # (cron_run_begin / cron_run_end), NOT from a time window.
         self._cron_thread_id: str | None = None
         self._cron_anchor_msg_id: str | None = None
         self._cron_thread_last_activity: float | None = None
+        # True while a cron run is executing (PRE_EXECUTE..FINALLY hooks).
+        self._cron_active: bool = False
+        # Buffered latest assistant message of the current cron run; flushed
+        # to the main channel by cron_run_end() so only the final reply shows.
+        self._cron_pending_message: tuple | None = None
         # Native reply tracking
         self._active_trigger_msg_id: str | None = None
         self._is_final_reply: bool = False
@@ -258,17 +265,69 @@ class BetterDiscordChannel(
                         if text:
                             await self.send_to_thread(thread_id, text=text)
                     return
-        # Final reply (normal message) → main channel.  Do NOT reset the cron
-        # thread here: a single cron run may emit several intermediate MESSAGE
-        # events (e.g. agent progress reports) before the real final reply.
-        # Thread reuse/creation is governed by cron_thread_ttl in
-        # _ensure_cron_thread instead.
+        # Final reply (normal message) → main channel.  During a cron run we
+        # buffer it here and only flush the LAST message when the run ends
+        # (cron_run_end, triggered by the FINALLY runtime hook).  That way
+        # intermediate agent progress messages never leak into the main
+        # channel — only the true final reply is delivered.
+        if self._cron_active:
+            self._cron_pending_message = (user_id, session_id, event, meta)
+            return
         await super().send_event(
             user_id=user_id,
             session_id=session_id,
             event=event,
             meta=meta,
         )
+
+    # ── cron run lifecycle (driven by runtime hooks) ────────────────────────
+
+    async def cron_run_begin(self, *, session_id: str, job_name: str) -> None:
+        """Start a cron run: force a fresh thinking thread for THIS run.
+
+        Called by the PRE_EXECUTE runtime hook before any agent event is
+        emitted, so the anchor + thread already exist before the agent's
+        first output (no more "agent speaks first, then a thread appears").
+
+        A new run never reuses a previous run's thread — state from the
+        last run was cleared by cron_run_end().
+        """
+        # Force a fresh thread: each cron run owns its own anchor + thread.
+        self._cron_thread_id = None
+        self._cron_anchor_msg_id = None
+        self._cron_thread_last_activity = None
+        self._cron_pending_message = None
+        self._cron_active = True
+        await self._ensure_cron_thread(session_id, {"job_name": job_name})
+
+    async def cron_run_end(self, *, session_id: str) -> None:
+        """Finish a cron run: flush the buffered final reply to the main
+        channel and reset run state so the next run starts completely fresh.
+
+        Called by the FINALLY runtime hook, i.e. after the whole event
+        stream — including the final reply emitted by ``envelope.finalize()``
+        — has been delivered to ``send_event``.
+        """
+        self._cron_active = False
+        pending = self._cron_pending_message
+        self._cron_pending_message = None
+        self._cron_thread_id = None
+        self._cron_anchor_msg_id = None
+        self._cron_thread_last_activity = None
+        if pending:
+            user_id, sess, event, meta = pending
+            try:
+                await super().send_event(
+                    user_id=user_id,
+                    session_id=sess,
+                    event=event,
+                    meta=meta,
+                )
+            except Exception:
+                logger.warning(
+                    "cron_run_end: failed to flush final reply",
+                    exc_info=True,
+                )
 
     async def _ensure_cron_thread(self, session_id: str, meta: dict) -> str | None:
         """Create (once per cron run) the thinking thread for a cron job.
@@ -277,15 +336,22 @@ class BetterDiscordChannel(
         channel, then creates a thread on it.  Subsequent tool/reasoning
         events for the same run are routed into that thread.
 
-        The thread is reused while tool/reasoning events keep flowing into it
-        (sliding ``cron_thread_ttl`` window, default 5 minutes).  A single
-        cron run may emit several intermediate MESSAGE events (agent reports)
-        between tool events, so the thread must NOT be reset on each message.
-        A fresh thread + anchor is created only when the window expires — i.e.
-        once the run is over and a later run starts (next day's schedule, or a
-        manual ``cron run`` minutes later).
+        Thread lifecycle is driven by the runtime hooks:
+        ``cron_run_begin`` (PRE_EXECUTE) clears state and creates the
+        thread up front; ``cron_run_end`` (FINALLY) clears it again.  While
+        ``_cron_active`` is True the same thread is always reused, no matter
+        how long the run takes.
+
+        The sliding ``cron_thread_ttl`` window is only a fallback for when
+        the hooks did not run (e.g. plugin loaded without hook registration)
+        — it prevents an abandoned thread from being reused across runs.
         """
         if self._cron_thread_id:
+            # Same run → always reuse (run boundary is defined by hooks,
+            # not by time).
+            if self._cron_active:
+                return self._cron_thread_id
+            # Fallback (hooks inactive): reuse while the window is fresh.
             if (
                 self._cron_thread_last_activity is not None
                 and time.time() - self._cron_thread_last_activity < self.cron_thread_ttl

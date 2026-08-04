@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 
 from .channel import BetterDiscordChannel
+from .cron_thread_hooks import CronThreadBeginHook, CronThreadEndHook
 
 logger = logging.getLogger("qwenpaw.plugin.better_discord")
 
@@ -63,6 +64,11 @@ class BetterDiscordPlugin:
                 },
             ],
         )
+        # One independent thinking thread per cron run.  The runtime hooks
+        # provide the real run boundary (PRE_EXECUTE => begin, FINALLY => end)
+        # so no time-window heuristic is needed.
+        api.register_runtime_hook(CronThreadBeginHook())
+        api.register_runtime_hook(CronThreadEndHook())
         logger.info("BetterDiscord plugin registered channel 'better_discord'")
 
 
