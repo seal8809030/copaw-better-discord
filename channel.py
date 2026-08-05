@@ -30,7 +30,7 @@ from .threads import ThreadMixin
 
 logger = logging.getLogger("qwenpaw.better_discord")
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 
 class BetterDiscordChannel(
@@ -179,6 +179,89 @@ class BetterDiscordChannel(
             require_mention=c.get("require_mention", False),
             accept_bot_messages=c.get("accept_bot_messages", False),
         )
+
+    # ── request construction (shared session + sender prefix) ───────────────
+
+    def build_agent_request_from_native(self, native_payload: Any) -> Any:
+        """Build AgentRequest from Discord native payload.
+
+        Two BetterDiscord enhancements on top of the official channel:
+
+        1. Shared per-channel session (guild channels)
+           The framework's chat lookup key is (session_id, user_id,
+           channel).  Every message in a guild channel already resolves to
+           the same session_id (``discord:ch:<id>``), but different users
+           still get separate chats — hence separate contexts.  By
+           normalizing ``request.user_id`` to ``guild:<channel_id>`` for
+           guild channels, everyone in the channel joins the SAME chat
+           context.  Access control is unaffected: the framework
+           authorizes via ``acl_sender_id`` (the real sender), not
+           ``request.user_id``.
+
+        2. Per-message sender prefix
+           Every user text in a guild channel is prefixed with the human
+           readable display name and the numeric user id, e.g.
+           ``阿喜(123456789012345678): 你好`` so the LLM always knows who
+           said what, even inside a shared conversation.
+        """
+        payload = native_payload if isinstance(native_payload, dict) else {}
+        meta = payload.get("meta") or {}
+        user_id = str(meta.get("user_id") or payload.get("sender_id") or "")
+        channel_id = meta.get("channel_id") or ""
+        is_dm = bool(meta.get("is_dm"))
+
+        request = super().build_agent_request_from_native(native_payload)
+
+        if is_dm or not channel_id:
+            # DM / group-DM / unknown: keep the official per-user behavior.
+            return request
+
+        # Guild channel: share one chat context for the whole channel.
+        request.user_id = f"guild:{channel_id}"
+
+        # Prefix every user text with the real sender's info.
+        display = self._resolve_display_name(user_id, meta)
+        prefix = f"{display}({user_id}): "
+        for msg in getattr(request, "input", None) or []:
+            content = getattr(msg, "content", None)
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if getattr(part, "type", None) == ContentType.TEXT:
+                    text = getattr(part, "text", "") or ""
+                    if text.strip():
+                        part.text = f"{prefix}{text}"
+
+        return request
+
+    def _resolve_display_name(self, user_id: str, meta: dict) -> str:
+        """Best-effort human readable name for a user.
+
+        Priority: guild nickname (``Member.display_name``) > global_name >
+        username > raw user id.  Only reads discord.py's in-memory cache
+        (synchronous, no race, no network round-trip).
+        """
+        cached_name = (meta.get("user_name") or "").strip()
+        if cached_name:
+            return cached_name
+        client = getattr(self, "_client", None)
+        if client is None:
+            return user_id
+        try:
+            uid = int(user_id)
+            cid = meta.get("channel_id")
+            if cid:
+                ch = client.get_channel(int(cid))
+                guild = getattr(ch, "guild", None)
+                member = guild.get_member(uid) if guild is not None else None
+                if member is not None:
+                    return member.display_name or member.name or user_id
+            user = client.get_user(uid)
+            if user is not None:
+                return user.global_name or user.name or user_id
+        except (TypeError, ValueError):
+            pass
+        return user_id
 
     # ── lifecycle hooks ─────────────────────────────────────────────────────
 
