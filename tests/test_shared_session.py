@@ -121,4 +121,14 @@ texts = [p.text for p in req.input[0].content]
 print("C5 texts:", texts)
 assert texts == ["阿喜（暱稱）(123): 第一部分", "阿喜（暱稱）(123): 第二部分"], texts
 
+# Case 6: slash command -> NO prefix (CommandHandler needs exact "/cmd"),
+# but user_id is still normalized to the shared guild session.
+native = mk_native(123, "ahsi", 111, "/new")
+native["meta"]["is_slash"] = True
+req = ch.build_agent_request_from_native(native)
+text = req.input[0].content[0].text
+print("C6 text:", repr(text), "user_id:", req.user_id)
+assert text == "/new", text
+assert req.user_id == "guild:111", req.user_id
+
 print("ALL TESTS PASSED")

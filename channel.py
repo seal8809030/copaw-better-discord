@@ -219,6 +219,12 @@ class BetterDiscordChannel(
         # Guild channel: share one chat context for the whole channel.
         request.user_id = f"guild:{channel_id}"
 
+        # Slash invocations must keep their exact "/cmd" text — CommandHandler
+        # matches on the raw command string and would not recognize a
+        # prefixed variant like "阿喜(123): /new".
+        if meta.get("is_slash"):
+            return request
+
         # Prefix every user text with the real sender's info.
         display = self._resolve_display_name(user_id, meta)
         prefix = f"{display}({user_id}): "
