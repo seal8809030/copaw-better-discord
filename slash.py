@@ -89,6 +89,11 @@ class SlashMixin:
                 "message_id": str(interaction.id),
                 "is_dm": interaction.guild_id is None,
                 "is_group": interaction.guild_id is not None,
+                # Mark slash invocations so downstream transforms (e.g. the
+                # sender prefix in build_agent_request_from_native) leave the
+                # command text untouched — CommandHandler matches exact
+                # "/cmd" text and would miss a prefixed variant.
+                "is_slash": True,
             },
         }
 

@@ -6,6 +6,7 @@ An enhanced Discord channel plugin for [QwenPaw](https://github.com/agentscope-a
 
 - **Embed cards** — tool calls (⚡), tool outputs (✅), and thinking (💭) rendered as color-coded Discord embeds
 - **Lazy thinking threads** — tool activity is streamed into a dedicated thread under the triggering message
+- **Cron thinking threads** — for scheduled (cron) runs there is no triggering message, so the channel auto-posts an anchor message `任務名稱 : <job_name>` and creates the thinking thread under it; tool calls, outputs, and reasoning from the cron run are kept inside that thread while the final reply still goes to the main channel
 - **LLM-based thread renaming** — the thinking thread is renamed automatically with a concise title (supports Traditional/Simplified Chinese detection), plus a live context-token usage suffix (`| 12.9K/128K - 9.8%`)
 - **Typing indicators** — the bot shows "typing…" while a request is being processed
 - **Table → image rendering** — Markdown tables in replies are rendered as clean dark-theme PNG images; each removed table is replaced by a circled-digit marker (①, ②, …) and each image is sent with the matching marker as its caption

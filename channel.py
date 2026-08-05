@@ -11,11 +11,12 @@ import asyncio
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
 import discord
-from qwenpaw.schemas import ContentType, MessageType, TextContent
+from qwenpaw.schemas import ContentType, MessageType, RunStatus, TextContent
 
 from qwenpaw.app.channels.base import OnReplySent, ProcessHandler
 from qwenpaw.app.channels.discord_.channel import DiscordChannel
@@ -29,7 +30,7 @@ from .threads import ThreadMixin
 
 logger = logging.getLogger("qwenpaw.better_discord")
 
-__version__ = "1.0.0"
+__version__ = "1.3.0"
 
 
 class BetterDiscordChannel(
@@ -64,6 +65,14 @@ class BetterDiscordChannel(
     typing_interval = 8
     rename_model = ""
     workspace_dir: Path | None = None
+    # How long a cron/proactive thinking thread stays active after the last
+    # tool/reasoning event written into it (sliding window).  A single cron
+    # run may emit several intermediate MESSAGE events (agent reports) and
+    # keeps producing tool events, so the thread must NOT be reset on each
+    # message.  Instead we reuse the same thread while tool events keep
+    # flowing, and create a fresh one once the window expires (e.g. the next
+    # day's run, or a manual `cron run` issued minutes later).
+    cron_thread_ttl = 300  # seconds (5 minutes)
 
     def __init__(self, **kwargs: Any) -> None:
         # Pop BetterDiscord-specific kwargs before passing the rest to
@@ -88,6 +97,17 @@ class BetterDiscordChannel(
         self._active_channel_id: str | None = None
         self._active_user_text: str | None = None
         self._active_reply_text: str | None = None
+        # Cron / proactive-send thinking thread (no trigger message available)
+        # One thread per cron run; run boundaries come from the runtime hooks
+        # (cron_run_begin / cron_run_end), NOT from a time window.
+        self._cron_thread_id: str | None = None
+        self._cron_anchor_msg_id: str | None = None
+        self._cron_thread_last_activity: float | None = None
+        # True while a cron run is executing (PRE_EXECUTE..FINALLY hooks).
+        self._cron_active: bool = False
+        # Buffered latest assistant message of the current cron run; flushed
+        # to the main channel by cron_run_end() so only the final reply shows.
+        self._cron_pending_message: tuple | None = None
         # Native reply tracking
         self._active_trigger_msg_id: str | None = None
         self._is_final_reply: bool = False
@@ -160,6 +180,95 @@ class BetterDiscordChannel(
             accept_bot_messages=c.get("accept_bot_messages", False),
         )
 
+    # ── request construction (shared session + sender prefix) ───────────────
+
+    def build_agent_request_from_native(self, native_payload: Any) -> Any:
+        """Build AgentRequest from Discord native payload.
+
+        Two BetterDiscord enhancements on top of the official channel:
+
+        1. Shared per-channel session (guild channels)
+           The framework's chat lookup key is (session_id, user_id,
+           channel).  Every message in a guild channel already resolves to
+           the same session_id (``discord:ch:<id>``), but different users
+           still get separate chats — hence separate contexts.  By
+           normalizing ``request.user_id`` to ``guild:<channel_id>`` for
+           guild channels, everyone in the channel joins the SAME chat
+           context.  Access control is unaffected: the framework
+           authorizes via ``acl_sender_id`` (the real sender), not
+           ``request.user_id``.
+
+        2. Per-message sender prefix
+           Every user text in a guild channel is prefixed with the human
+           readable display name and the numeric user id, e.g.
+           ``阿喜(123456789012345678): 你好`` so the LLM always knows who
+           said what, even inside a shared conversation.
+        """
+        payload = native_payload if isinstance(native_payload, dict) else {}
+        meta = payload.get("meta") or {}
+        user_id = str(meta.get("user_id") or payload.get("sender_id") or "")
+        channel_id = meta.get("channel_id") or ""
+        is_dm = bool(meta.get("is_dm"))
+
+        request = super().build_agent_request_from_native(native_payload)
+
+        if is_dm or not channel_id:
+            # DM / group-DM / unknown: keep the official per-user behavior.
+            return request
+
+        # Guild channel: share one chat context for the whole channel.
+        request.user_id = f"guild:{channel_id}"
+
+        # Slash invocations must keep their exact "/cmd" text — CommandHandler
+        # matches on the raw command string and would not recognize a
+        # prefixed variant like "阿喜(123): /new".
+        if meta.get("is_slash"):
+            return request
+
+        # Prefix every user text with the real sender's info.
+        display = self._resolve_display_name(user_id, meta)
+        prefix = f"{display}({user_id}): "
+        for msg in getattr(request, "input", None) or []:
+            content = getattr(msg, "content", None)
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if getattr(part, "type", None) == ContentType.TEXT:
+                    text = getattr(part, "text", "") or ""
+                    if text.strip():
+                        part.text = f"{prefix}{text}"
+
+        return request
+
+    def _resolve_display_name(self, user_id: str, meta: dict) -> str:
+        """Best-effort human readable name for a user.
+
+        Priority: guild nickname (``Member.display_name``) > global_name >
+        username > raw user id.  Only reads discord.py's in-memory cache
+        (synchronous, no race, no network round-trip).
+        """
+        cached_name = (meta.get("user_name") or "").strip()
+        if cached_name:
+            return cached_name
+        client = getattr(self, "_client", None)
+        if client is None:
+            return user_id
+        try:
+            uid = int(user_id)
+            cid = meta.get("channel_id")
+            if cid:
+                ch = client.get_channel(int(cid))
+                guild = getattr(ch, "guild", None)
+                member = guild.get_member(uid) if guild is not None else None
+                if member is not None:
+                    return member.display_name or member.name or user_id
+            user = client.get_user(uid)
+            if user is not None:
+                return user.global_name or user.name or user_id
+        except (TypeError, ValueError):
+            pass
+        return user_id
+
     # ── lifecycle hooks ─────────────────────────────────────────────────────
 
     async def _before_consume_process(self, request: Any) -> None:
@@ -213,6 +322,164 @@ class BetterDiscordChannel(
         await super()._on_consume_error(request, to_handle, err_text)
 
     # ── streaming / event interception ──────────────────────────────────────
+
+    async def send_event(self, *, user_id: str, session_id: str, event: Any,
+                         meta: dict | None = None) -> None:
+        """Route cron / proactive tool & reasoning events into a dedicated
+        thinking thread (anchor message "任務名稱 : …" + thread).
+
+        Normal interactive conversations flow through
+        ``on_event_message_completed`` instead, so this override only
+        affects the cron / proactive-send path (CronExecutor → send_event).
+        """
+        obj = getattr(event, "object", None)
+        status = getattr(event, "status", None)
+        if obj != "message" or status != RunStatus.Completed:
+            return
+
+        msg_type = getattr(event, "type", None)
+        meta = dict(meta or {})
+
+        # Tool / reasoning events during a cron run → thread (no trigger msg).
+        if msg_type in TOOL_TYPES or msg_type == MessageType.REASONING:
+            if not meta.get("message_id"):
+                thread_id = await self._ensure_cron_thread(session_id, meta)
+                if thread_id:
+                    self._cron_thread_last_activity = time.time()
+                    embed = self.build_embed(event)
+                    if embed:
+                        await self.send_to_thread(thread_id, embed=embed)
+                    else:
+                        text = self.build_fallback_text(event)
+                        if text:
+                            await self.send_to_thread(thread_id, text=text)
+                    return
+        # Final reply (normal message) → main channel.  During a cron run we
+        # buffer it here and only flush the LAST message when the run ends
+        # (cron_run_end, triggered by the FINALLY runtime hook).  That way
+        # intermediate agent progress messages never leak into the main
+        # channel — only the true final reply is delivered.
+        if self._cron_active:
+            self._cron_pending_message = (user_id, session_id, event, meta)
+            return
+        await super().send_event(
+            user_id=user_id,
+            session_id=session_id,
+            event=event,
+            meta=meta,
+        )
+
+    # ── cron run lifecycle (driven by runtime hooks) ────────────────────────
+
+    async def cron_run_begin(self, *, session_id: str, job_name: str) -> None:
+        """Start a cron run: force a fresh thinking thread for THIS run.
+
+        Called by the PRE_EXECUTE runtime hook before any agent event is
+        emitted, so the anchor + thread already exist before the agent's
+        first output (no more "agent speaks first, then a thread appears").
+
+        A new run never reuses a previous run's thread — state from the
+        last run was cleared by cron_run_end().
+        """
+        # Force a fresh thread: each cron run owns its own anchor + thread.
+        self._cron_thread_id = None
+        self._cron_anchor_msg_id = None
+        self._cron_thread_last_activity = None
+        self._cron_pending_message = None
+        self._cron_active = True
+        await self._ensure_cron_thread(session_id, {"job_name": job_name})
+
+    async def cron_run_end(self, *, session_id: str) -> None:
+        """Finish a cron run: flush the buffered final reply to the main
+        channel and reset run state so the next run starts completely fresh.
+
+        Called by the FINALLY runtime hook, i.e. after the whole event
+        stream — including the final reply emitted by ``envelope.finalize()``
+        — has been delivered to ``send_event``.
+        """
+        self._cron_active = False
+        pending = self._cron_pending_message
+        self._cron_pending_message = None
+        self._cron_thread_id = None
+        self._cron_anchor_msg_id = None
+        self._cron_thread_last_activity = None
+        if pending:
+            user_id, sess, event, meta = pending
+            try:
+                await super().send_event(
+                    user_id=user_id,
+                    session_id=sess,
+                    event=event,
+                    meta=meta,
+                )
+            except Exception:
+                logger.warning(
+                    "cron_run_end: failed to flush final reply",
+                    exc_info=True,
+                )
+
+    async def _ensure_cron_thread(self, session_id: str, meta: dict) -> str | None:
+        """Create (once per cron run) the thinking thread for a cron job.
+
+        Sends an anchor message ``任務名稱 : <job_name>`` to the target
+        channel, then creates a thread on it.  Subsequent tool/reasoning
+        events for the same run are routed into that thread.
+
+        Thread lifecycle is driven by the runtime hooks:
+        ``cron_run_begin`` (PRE_EXECUTE) clears state and creates the
+        thread up front; ``cron_run_end`` (FINALLY) clears it again.  While
+        ``_cron_active`` is True the same thread is always reused, no matter
+        how long the run takes.
+
+        The sliding ``cron_thread_ttl`` window is only a fallback for when
+        the hooks did not run (e.g. plugin loaded without hook registration)
+        — it prevents an abandoned thread from being reused across runs.
+        """
+        if self._cron_thread_id:
+            # Same run → always reuse (run boundary is defined by hooks,
+            # not by time).
+            if self._cron_active:
+                return self._cron_thread_id
+            # Fallback (hooks inactive): reuse while the window is fresh.
+            if (
+                self._cron_thread_last_activity is not None
+                and time.time() - self._cron_thread_last_activity < self.cron_thread_ttl
+            ):
+                return self._cron_thread_id
+            # Expired window → clear and create a fresh thread below.
+            self._cron_thread_id = None
+            self._cron_anchor_msg_id = None
+            self._cron_thread_last_activity = None
+
+        # Resolve target channel from session_id (discord:ch:<id>) or meta.
+        cid = meta.get("channel_id")
+        if not cid:
+            parts = (session_id or "").split(":")
+            if len(parts) >= 3 and parts[0] == "discord" and parts[1] == "ch":
+                cid = parts[2]
+        if not cid:
+            return None
+        try:
+            channel = self._client.get_channel(int(cid)) or await self._client.fetch_channel(int(cid))
+        except Exception:
+            logger.warning("Cron thread: cannot resolve channel %s", cid, exc_info=True)
+            return None
+
+        job_name = (meta.get("job_name") or "Cron 任務").strip()
+        try:
+            anchor = await channel.send(f"任務名稱 : {job_name}")
+            thread = await anchor.create_thread(
+                name=job_name[:100] or "💬 thinking...",
+                auto_archive_duration=self.thread_auto_archive,
+            )
+            self._cron_thread_id = str(thread.id)
+            self._cron_anchor_msg_id = str(anchor.id)
+            self._cron_thread_last_activity = time.time()
+            logger.info("Cron thread created: %s (anchor %s)", thread.id, anchor.id)
+            return self._cron_thread_id
+        except Exception:
+            logger.warning("Cron thread creation failed in channel %s", cid, exc_info=True)
+            return None
 
     async def on_streaming_end(self, request: Any, to_handle: str, event: Any,
                                send_meta: dict[str, Any], stream_type: str,
