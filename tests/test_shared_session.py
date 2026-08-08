@@ -105,13 +105,31 @@ print("C3 user_id:", req.user_id, "text:", repr(req.input[0].content[0].text))
 assert req.user_id == "123", req.user_id
 assert req.input[0].content[0].text == "私訊你好"
 
-# Case 4: guild channel, unknown user (cache miss) -> fallback to user_id
+# Case 4: guild channel, unknown user (cache miss) -> fallback to
+# native sender_id username ("ghost"), not the raw numeric id
 req = ch.build_agent_request_from_native(
     mk_native(999, "ghost", 111, "測試")
 )
 text = req.input[0].content[0].text
 print("C4 text:", repr(text))
+assert text == "ghost(999): 測試", text
+
+# Case 4b: cache miss AND sender_id has no usable name (pure digits) ->
+# degrade to raw user id
+req = ch.build_agent_request_from_native(
+    mk_native(999, "888", 111, "測試")
+)
+text = req.input[0].content[0].text
+print("C4b text:", repr(text))
 assert text == "999(999): 測試", text
+
+# Case 4c: legacy discriminator format -> username only
+req = ch.build_agent_request_from_native(
+    mk_native(999, "ghost#1234", 111, "測試")
+)
+text = req.input[0].content[0].text
+print("C4c text:", repr(text))
+assert text == "ghost(999): 測試", text
 
 # Case 5: multiple text parts in one message
 native = mk_native(123, "ahsi", 111, "第一部分")
