@@ -21,9 +21,11 @@ from qwenpaw.schemas import ContentType, MessageType, RunStatus, TextContent
 from qwenpaw.app.channels.base import OnReplySent, ProcessHandler
 from qwenpaw.app.channels.discord_.channel import DiscordChannel
 
+from .approval_panel import ApprovalPanelMixin
 from .content import extract_text
 from .embeds import EmbedMixin, TOOL_TYPES
 from .indicators import TypingMixin
+from .model_panel import ModelPanelMixin
 from .sender import SendMixin
 from .slash import SlashMixin
 from .threads import ThreadMixin
@@ -39,6 +41,8 @@ class BetterDiscordChannel(
     ThreadMixin,
     TypingMixin,
     SlashMixin,
+    ModelPanelMixin,
+    ApprovalPanelMixin,
     DiscordChannel,
 ):
     """Enhanced Discord channel with embed cards, typing indicators, thinking
@@ -123,6 +127,13 @@ class BetterDiscordChannel(
 
             @self._client.event
             async def on_interaction(interaction: discord.Interaction) -> None:
+                # Route panel component interactions (select/buttons)
+                # before falling through to the slash command tree.
+                if interaction.type == discord.InteractionType.component:
+                    if await self.handle_model_component(interaction):
+                        return
+                    if await self.handle_approval_component(interaction):
+                        return
                 await self._cmd_tree.interaction(interaction)
 
             @self._client.event
@@ -210,7 +221,29 @@ class BetterDiscordChannel(
         channel_id = meta.get("channel_id") or ""
         is_dm = bool(meta.get("is_dm"))
 
-        request = super().build_agent_request_from_native(native_payload)
+        # The framework may build the SAME native payload twice per message:
+        # ``_consume_one_request`` calls ``_payload_to_request`` and then
+        # ``_consume_with_tracker`` hands the same native payload to the
+        # task tracker, whose ``_stream_with_tracker`` builds it again.
+        # The request's ``Message.content`` references the payload's own
+        # ``content_parts`` list directly, so a naive in-place sender
+        # prefix below would poison the payload and the second build would
+        # prefix the already-prefixed text again (doubled prefix in the
+        # LLM context).  Build from fresh copies of the text parts instead.
+        if not is_dm and isinstance(payload.get("content_parts"), list):
+            fresh = [
+                part.model_copy()
+                if (
+                    getattr(part, "type", None) == ContentType.TEXT
+                    and hasattr(part, "model_copy")
+                )
+                else part
+                for part in payload["content_parts"]
+            ]
+            payload = dict(payload)
+            payload["content_parts"] = fresh
+
+        request = super().build_agent_request_from_native(payload)
 
         if is_dm or not channel_id:
             # DM / group-DM / unknown: keep the official per-user behavior.
@@ -226,7 +259,11 @@ class BetterDiscordChannel(
             return request
 
         # Prefix every user text with the real sender's info.
-        display = self._resolve_display_name(user_id, meta)
+        display = self._resolve_display_name(
+            user_id,
+            meta,
+            fallback_name=payload.get("sender_id") or "",
+        )
         prefix = f"{display}({user_id}): "
         for msg in getattr(request, "input", None) or []:
             content = getattr(msg, "content", None)
@@ -240,33 +277,51 @@ class BetterDiscordChannel(
 
         return request
 
-    def _resolve_display_name(self, user_id: str, meta: dict) -> str:
+    def _resolve_display_name(
+        self,
+        user_id: str,
+        meta: dict,
+        fallback_name: str = "",
+    ) -> str:
         """Best-effort human readable name for a user.
 
         Priority: guild nickname (``Member.display_name``) > global_name >
         username > raw user id.  Only reads discord.py's in-memory cache
         (synchronous, no race, no network round-trip).
+
+        ``fallback_name`` is the native payload's ``sender_id``, i.e.
+        ``str(message.author)`` (the user's Discord username, possibly
+        ``name#discriminator`` on legacy accounts).  It is a strictly
+        better fallback than the raw numeric id: the official channel
+        never puts a name into ``meta`` and the gateway intents do not
+        include ``members``, so the discord.py caches are usually empty
+        and the old code always degraded to ``ID(ID)``.
         """
         cached_name = (meta.get("user_name") or "").strip()
         if cached_name:
             return cached_name
         client = getattr(self, "_client", None)
-        if client is None:
-            return user_id
-        try:
-            uid = int(user_id)
-            cid = meta.get("channel_id")
-            if cid:
-                ch = client.get_channel(int(cid))
-                guild = getattr(ch, "guild", None)
-                member = guild.get_member(uid) if guild is not None else None
-                if member is not None:
-                    return member.display_name or member.name or user_id
-            user = client.get_user(uid)
-            if user is not None:
-                return user.global_name or user.name or user_id
-        except (TypeError, ValueError):
-            pass
+        if client is not None:
+            try:
+                uid = int(user_id)
+                cid = meta.get("channel_id")
+                if cid:
+                    ch = client.get_channel(int(cid))
+                    guild = getattr(ch, "guild", None)
+                    member = guild.get_member(uid) if guild is not None else None
+                    if member is not None:
+                        return member.display_name or member.name or user_id
+                user = client.get_user(uid)
+                if user is not None:
+                    return user.global_name or user.name or user_id
+            except (TypeError, ValueError):
+                pass
+        # Final fallback: native ``sender_id`` holds the username.  A real
+        # name is far better than a raw id; strip any legacy #discriminator
+        # and refuse purely numeric strings (defensive, id-like).
+        fallback_name = (fallback_name or "").strip()
+        if fallback_name and not fallback_name.isdigit():
+            return fallback_name.split("#")[0]
         return user_id
 
     # ── lifecycle hooks ─────────────────────────────────────────────────────

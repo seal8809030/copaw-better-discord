@@ -36,7 +36,7 @@ class SlashMixin:
 
         # 1. Daemon commands
         try:
-            from qwenpaw.app.runner.daemon_commands import DAEMON_SHORT_ALIASES
+            from qwenpaw.runtime.commands.daemon import DAEMON_SHORT_ALIASES
             for _alias, sub in DAEMON_SHORT_ALIASES.items():
                 if sub == "logs":
                     if sub in seen:
@@ -54,9 +54,59 @@ class SlashMixin:
 
         # 2. Control commands (dynamic registry)
         try:
-            from qwenpaw.app.runner.control_commands import _COMMAND_REGISTRY
-            for cmd_name in _COMMAND_REGISTRY:
-                _register(cmd_name.lstrip("/"), f"Execute /{cmd_name.lstrip('/')}")
+            from qwenpaw.runtime.commands.control import _COMMAND_REGISTRY
+            for raw_name in _COMMAND_REGISTRY:
+                name = raw_name.lstrip("/")
+                if name == "model":
+                    # /model opens the interactive panel; with args it keeps
+                    # the official text subcommands (list/reset/info/switch).
+                    if name in seen:
+                        continue
+                    seen.add(name)
+
+                    async def _model_cmd(
+                        interaction: discord.Interaction,
+                        args: str = "",
+                    ) -> None:
+                        if args.strip():
+                            await self._dispatch_slash(
+                                interaction,
+                                f"/model {args}",
+                            )
+                        else:
+                            await self.open_model_panel(interaction)
+                    _model_cmd.__name__ = "_cmd_model_panel"
+                    tree.command(
+                        name="model",
+                        description="Show or switch AI model (interactive panel)",
+                    )(_model_cmd)
+                    continue
+                if name == "approval":
+                    # /approval opens the interactive approval panel; with
+                    # args it keeps the official text subcommands
+                    # (approve/deny/list/cancel).
+                    if name in seen:
+                        continue
+                    seen.add(name)
+
+                    async def _approval_cmd(
+                        interaction: discord.Interaction,
+                        args: str = "",
+                    ) -> None:
+                        if args.strip():
+                            await self._dispatch_slash(
+                                interaction,
+                                f"/approval {args}",
+                            )
+                        else:
+                            await self.open_approval_panel(interaction)
+                    _approval_cmd.__name__ = "_cmd_approval_panel"
+                    tree.command(
+                        name="approval",
+                        description="Manage tool approvals (interactive panel)",
+                    )(_approval_cmd)
+                    continue
+                _register(name, f"Execute /{name}")
         except Exception as e:
             logger.warning("Control slash commands: %s", e)
 
